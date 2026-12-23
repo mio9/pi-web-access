@@ -62,6 +62,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "@mozilla/readability": "^0.6.0",
+    "ddg-ts": "git+https://github.com/mio9/ddg-ts.git",
     "defuddle": "0.19.3",
     "linkedom": "^0.18.15",
     "p-limit": "^6.1.0",
