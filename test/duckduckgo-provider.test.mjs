@@ -8,12 +8,35 @@ import { test } from "node:test";
 const duckDuckGoModuleUrl = new URL("../duckduckgo.ts", import.meta.url).href;
 const searchModuleUrl = new URL("../gemini-search.ts", import.meta.url).href;
 
+const ddgTsStub = `
+	export async function searchBrowser(query, options) {
+		return globalThis.ddgBrowserSearch(query, options);
+	}
+	export async function search() {
+		throw new Error("Unexpected HTML endpoint search");
+	}
+`;
+
 function runChild(script, env = {}) {
 	const childEnv = { ...process.env };
 	for (const key of ["PI_CODING_AGENT_DIR", "TAVILY_API_KEY"]) delete childEnv[key];
 	Object.assign(childEnv, env);
 	return spawnSync(process.execPath, ["--input-type=module"], {
-		input: script,
+		input: `
+			import { registerHooks } from "node:module";
+			registerHooks({
+				resolve(specifier, context, nextResolve) {
+					if (specifier === "ddg-ts") return { url: "test:ddg-ts", shortCircuit: true };
+					return nextResolve(specifier, context);
+				},
+				load(url, context, nextLoad) {
+					if (url === "test:ddg-ts") return { format: "module", source: ${JSON.stringify(ddgTsStub)}, shortCircuit: true };
+					return nextLoad(url, context);
+				},
+			});
+			globalThis.ddgBrowserSearch = async () => { throw new Error("Unexpected browser search"); };
+			${script}
+		`,
 		encoding: "utf8",
 		env: childEnv,
 		maxBuffer: 2 * 1024 * 1024,
@@ -26,45 +49,37 @@ async function createConfig(config) {
 	return home;
 }
 
-const RESULT_HTML = `
-<div class="links_main"><div class="result"><h2 class="result__title"><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.com%2Fa"> Example Docs </a></h2><div class="result__snippet">First snippet</div></div></div>
-<div class="links_main"><div class="result"><h2 class="result__title"><a href="https://example.net/b">Example Net</a></h2><div class="result__snippet">Second snippet</div></div></div>
-<div class="links_main"><div class="result"><h2 class="result__title"><a href="javascript:alert(1)">Bad</a></h2><div class="result__snippet">Bad snippet</div></div></div>`;
+const RESULTS = [
+	{ title: "Bad", url: "javascript:alert(1)", abstract: "Bad snippet" },
+	{ title: "Example Docs", url: "//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.com%2Fa", abstract: "First snippet" },
+	{ title: "Example Net", url: "https://example.net/b", abstract: "Second snippet" },
+	{ title: "Over Limit", url: "https://example.com/c", abstract: "Third snippet" },
+];
 
-const INVALID_RESULT_HTML = `
-<div class="links_main"><div class="result"><h2 class="result__title"><a href="javascript:alert(1)">Bad</a></h2><div class="result__snippet">Bad snippet</div></div></div>`;
-
-test("DuckDuckGo uses ddg-ts, decodes redirects, and caps results", () => {
+test("DuckDuckGo uses ddg-ts browser search, decodes redirects, and caps results", () => {
 	const child = runChild(`
-		let capturedUrl = "";
-		let capturedMethod = "";
-		let capturedBody = "";
-		let capturedHeaders = null;
-		globalThis.fetch = async (url, init) => {
-			capturedUrl = String(url);
-			capturedMethod = init.method;
-			capturedBody = String(init.body);
-			capturedHeaders = init.headers;
-			return new Response(${JSON.stringify(RESULT_HTML)}, { status: 200 });
+		let capturedQuery = "";
+		globalThis.ddgBrowserSearch = async (query) => {
+			capturedQuery = query;
+			return ${JSON.stringify(RESULTS)};
 		};
 		const { searchWithDuckDuckGo, isDuckDuckGoAvailable } = await import(${JSON.stringify(duckDuckGoModuleUrl)});
-		const result = await searchWithDuckDuckGo("example search", { numResults: 1 });
-		console.log(JSON.stringify({ capturedUrl, capturedMethod, capturedBody, capturedHeaders, available: isDuckDuckGoAvailable(), result }));
+		const result = await searchWithDuckDuckGo("example search", { numResults: 2 });
+		console.log(JSON.stringify({ capturedQuery, available: isDuckDuckGoAvailable(), result }));
 	`);
 	assert.equal(child.status, 0, child.stderr);
 	const output = JSON.parse(child.stdout.trim());
-	const url = new URL(output.capturedUrl);
-	assert.equal(url.origin + url.pathname, "https://html.duckduckgo.com/html/");
-	assert.equal(output.capturedMethod, "POST");
-	assert.equal(new URLSearchParams(output.capturedBody).get("q"), "example search");
-	assert.equal(output.capturedHeaders["Content-Type"], "application/x-www-form-urlencoded");
+	assert.equal(output.capturedQuery, "example search");
 	assert.equal(output.available, true);
-	assert.deepEqual(output.result.results, [{ title: "Example Docs", url: "https://docs.example.com/a", snippet: "First snippet" }]);
+	assert.deepEqual(output.result.results, [
+		{ title: "Example Docs", url: "https://docs.example.com/a", snippet: "First snippet" },
+		{ title: "Example Net", url: "https://example.net/b", snippet: "Second snippet" },
+	]);
 });
 
 test("DuckDuckGo enforces local domain filters and accepts filtered empty results", () => {
 	const child = runChild(`
-		globalThis.fetch = async () => new Response(${JSON.stringify(RESULT_HTML)}, { status: 200 });
+		globalThis.ddgBrowserSearch = async () => ${JSON.stringify(RESULTS.slice(0, 3))};
 		const { searchWithDuckDuckGo, resetDuckDuckGoRateLimit } = await import(${JSON.stringify(duckDuckGoModuleUrl)});
 		resetDuckDuckGoRateLimit({ minIntervalMs: 0, cooldownMs: 0 });
 		const allowed = await searchWithDuckDuckGo("example", { domainFilter: ["example.net"], numResults: 3 });
@@ -83,9 +98,12 @@ test("DuckDuckGo invalid results fail directly and fall through configured inval
 	});
 	const child = runChild(`
 		const calls = [];
+		globalThis.ddgBrowserSearch = async () => {
+			calls.push("ddg-ts");
+			return [{ title: "Bad", url: "javascript:alert(1)", abstract: "Bad snippet" }];
+		};
 		globalThis.fetch = async (url) => {
 			calls.push(String(url));
-			if (String(url).startsWith("https://html.duckduckgo.com/html/")) return new Response(${JSON.stringify(INVALID_RESULT_HTML)}, { status: 200 });
 			if (String(url) === "https://api.tavily.com/search") return new Response(JSON.stringify({ answer: "fallback", results: [] }), { status: 200 });
 			throw new Error("Unexpected fetch " + url);
 		};
@@ -101,11 +119,7 @@ test("DuckDuckGo invalid results fail directly and fall through configured inval
 	const output = JSON.parse(child.stdout.trim());
 	assert.match(output.directError, /DuckDuckGo returned no parseable results/);
 	assert.equal(output.routed.provider, "tavily");
-	assert.deepEqual(output.calls, [
-		"https://html.duckduckgo.com/html/",
-		"https://html.duckduckgo.com/html/",
-		"https://api.tavily.com/search",
-	]);
+	assert.deepEqual(output.calls, ["ddg-ts", "ddg-ts", "https://api.tavily.com/search"]);
 });
 
 test("DuckDuckGo 503 falls through configured transient routing", async () => {
@@ -113,8 +127,8 @@ test("DuckDuckGo 503 falls through configured transient routing", async () => {
 		searchRouting: { providers: ["duckduckgo", "tavily"], fallbackOn: ["transient"] },
 	});
 	const child = runChild(`
+		globalThis.ddgBrowserSearch = async () => { throw new Error("DuckDuckGo browser request failed: 503 Service Unavailable"); };
 		globalThis.fetch = async (url) => {
-			if (String(url).startsWith("https://html.duckduckgo.com/html/")) return new Response("unavailable", { status: 503 });
 			if (String(url) === "https://api.tavily.com/search") return new Response(JSON.stringify({ answer: "fallback", results: [] }), { status: 200 });
 			throw new Error("Unexpected fetch " + url);
 		};
@@ -125,20 +139,18 @@ test("DuckDuckGo 503 falls through configured transient routing", async () => {
 	assert.equal(JSON.parse(child.stdout.trim()).provider, "tavily");
 });
 
-test("DuckDuckGo reports HTTP bot checks distinctly and returns no-results pages as empty", async () => {
+test("DuckDuckGo reports browser bot checks distinctly and returns no-results pages as empty", async () => {
 	const home = await createConfig({
 		searchRouting: { providers: ["duckduckgo", "tavily"], fallbackOn: ["quota"] },
 	});
 	const child = runChild(`
-		const pages = {
-			status202: [202, '<p>please wait</p>'],
-			empty: [200, '<div class="no-results__message">No results found for <b>zzz</b>.</div>'],
+		globalThis.ddgBrowserSearch = async (query) => {
+			if (query === "status202") throw new Error("DuckDuckGo returned an anomaly challenge (HTTP 202); try again later or use a proxy");
+			return [];
 		};
-		globalThis.fetch = async (url, init) => {
+		globalThis.fetch = async (url) => {
 			if (String(url) === "https://api.tavily.com/search") return new Response(JSON.stringify({ answer: "fallback", results: [] }), { status: 200 });
-			const query = new URLSearchParams(init.body).get("q");
-			const [status, body] = pages[query];
-			return new Response(body, { status });
+			throw new Error("Unexpected fetch " + url);
 		};
 		const { searchWithDuckDuckGo, resetDuckDuckGoRateLimit } = await import(${JSON.stringify(duckDuckGoModuleUrl)});
 		resetDuckDuckGoRateLimit({ minIntervalMs: 0, cooldownMs: 0 });
@@ -156,16 +168,19 @@ test("DuckDuckGo reports HTTP bot checks distinctly and returns no-results pages
 	assert.equal(output.routed, "tavily");
 });
 
-test("DuckDuckGo skips the network after a bot check so routing falls through at once", async () => {
+test("DuckDuckGo skips the browser after a bot check so routing falls through at once", async () => {
 	const home = await createConfig({
 		searchRouting: { providers: ["duckduckgo", "tavily"], fallbackOn: ["quota"] },
 	});
 	const child = runChild(`
-		const calls = [];
+		let browserCalls = 0;
+		globalThis.ddgBrowserSearch = async () => {
+			browserCalls++;
+			throw new Error("DuckDuckGo returned an anomaly challenge (HTTP 202); try again later or use a proxy");
+		};
 		globalThis.fetch = async (url) => {
-			calls.push(new URL(url).host);
 			if (String(url) === "https://api.tavily.com/search") return new Response(JSON.stringify({ answer: "fallback", results: [] }), { status: 200 });
-			return new Response("<p>please wait</p>", { status: 202 });
+			throw new Error("Unexpected fetch " + url);
 		};
 		const { searchWithDuckDuckGo } = await import(${JSON.stringify(duckDuckGoModuleUrl)});
 		const { search } = await import(${JSON.stringify(searchModuleUrl)});
@@ -173,13 +188,13 @@ test("DuckDuckGo skips the network after a bot check so routing falls through at
 		let second = "";
 		try { await searchWithDuckDuckGo("second"); } catch (error) { second = String(error); }
 		const routed = await search("third", { provider: "auto" });
-		console.log(JSON.stringify({ second, routed: routed.provider, calls }));
+		console.log(JSON.stringify({ second, routed: routed.provider, browserCalls }));
 	`, { PI_CODING_AGENT_DIR: home, TAVILY_API_KEY: "tavily-test-key" });
 	assert.equal(child.status, 0, child.stderr);
 	const output = JSON.parse(child.stdout.trim());
 	assert.match(output.second, /not retrying for 30m .*rate limited/);
 	assert.equal(output.routed, "tavily");
-	assert.deepEqual(output.calls, ["html.duckduckgo.com", "api.tavily.com"]);
+	assert.equal(output.browserCalls, 1);
 	const shared = JSON.parse(await readFile(join(home, "duckduckgo-cooldown.json"), "utf8"));
 	assert.ok(shared.blockedUntil > Date.now(), "the pause is written for other Pi processes");
 });
@@ -189,14 +204,15 @@ test("DuckDuckGo timeout falls through configured network routing instead of cou
 		searchRouting: { providers: ["duckduckgo", "tavily"], fallbackOn: ["network"] },
 	});
 	const child = runChild(`
-		globalThis.fetch = async (url, init) => {
+		globalThis.ddgBrowserSearch = async () => new Promise(() => {});
+		globalThis.fetch = async (url) => {
 			if (String(url) === "https://api.tavily.com/search") return new Response(JSON.stringify({ answer: "fallback", results: [] }), { status: 200 });
-			return new Promise(() => {});
+			throw new Error("Unexpected fetch " + url);
 		};
 		const { resetDuckDuckGoRateLimit } = await import(${JSON.stringify(duckDuckGoModuleUrl)});
 		resetDuckDuckGoRateLimit({ minIntervalMs: 0, timeoutMs: 50 });
-		const keepAlive = setTimeout(() => {}, 5000); // AbortSignal.timeout alone does not keep Node running
 		const { search } = await import(${JSON.stringify(searchModuleUrl)});
+		const keepAlive = setTimeout(() => {}, 5000); // AbortSignal.timeout alone does not keep Node running
 		const routed = await search("slow", { provider: "auto" });
 		console.log(JSON.stringify({ routed: routed.provider }));
 		clearTimeout(keepAlive);

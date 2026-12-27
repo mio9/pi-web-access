@@ -1,4 +1,4 @@
-import { search } from "ddg-ts";
+import { searchBrowser } from "ddg-ts";
 import { activityMonitor } from "./activity.ts";
 import { awaitWithAbort } from "./abortable.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
@@ -8,7 +8,7 @@ import type { SearchOptions, SearchResult, SearchResponse } from "./perplexity.t
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { getWebSearchConfigDir } from "./utils.ts";
 
-const SEARCH_URL = "https://html.duckduckgo.com/html/";
+const SEARCH_URL = "https://duckduckgo.com/";
 /** Bot-check pause, shared by every Pi process using this config directory. */
 const STATE_FILE = "duckduckgo-cooldown.json";
 let rateLimit: DuckDuckGoRateLimit | null = null;
@@ -69,7 +69,7 @@ export async function searchWithDuckDuckGo(query: string, options: SearchOptions
 
 	try {
 		return await getRateLimit().run(async signal => {
-			const found = await awaitWithAbort(search(query), signal).catch((err: unknown) => {
+			const found = await awaitWithAbort(searchBrowser(query), signal).catch((err: unknown) => {
 				const message = err instanceof Error ? err.message : String(err);
 				if (message.includes("anomaly challenge")) throw new DuckDuckGoBotCheckError(202);
 				const status = message.match(/request failed:\s*(\d{3})\b/i)?.[1];
@@ -89,7 +89,7 @@ export async function searchWithDuckDuckGo(query: string, options: SearchOptions
 				results.push({ title, url: resultUrl, snippet });
 				if (results.length >= normalizeSearchResultCount(options.numResults)) break;
 			}
-			// shortcut: ddg-ts returns [] for both no-results and unrecognized 200 HTML, so those cases cannot be distinguished here.
+			// ddg-ts returns [] for both no-results and an unrecognized rendered page, so those cases cannot be distinguished here.
 			if (parseableResults === 0 && found.length > 0) {
 				throw new Error("DuckDuckGo returned no parseable results (invalid response)");
 			}
