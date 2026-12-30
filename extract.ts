@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { extname } from "node:path";
 import { pathToFileURL } from "node:url";
 import type TurndownService from "turndown";
+import type { Browser, Page } from "playwright";
 import pLimit from "p-limit";
 import { activityMonitor } from "./activity.ts";
 import { extractRSCContent } from "./rsc-extract.ts";
@@ -633,6 +634,7 @@ export async function extractContent(
 		const parsed = new URL(url);
 		if (parsed.protocol === "http:" || parsed.protocol === "https:") remoteUrl = parsed;
 	} catch {
+		// Local paths and other non-URL inputs are handled by their own extractors.
 	}
 	if (remoteUrl) {
 		try {
@@ -922,6 +924,8 @@ export async function extractContent(
 
 	let httpResult: ExtractedContent | null = null;
 	let declaredLinks: DeclaredWebLink[] = [];
+	let browserAttempted = false;
+	let browserError: string | null = null;
 	const withDeclaredLinks = (result: ExtractedContent): ExtractedContent => ({
 		...result,
 		content: appendDeclaredWebLinks(result.content, declaredLinks),
@@ -930,6 +934,7 @@ export async function extractContent(
 		? { ...httpResult, error: message }
 		: { url, title: "", content: "", error: message };
 	const runHttpProvider = async (): Promise<ExtractedContent | null> => {
+		const startedAt = Date.now();
 		const { declaredLinks: discoveredLinks = [], ...result } = await extractViaHttp(url, fetchTimeoutMs, signal, options);
 		httpResult = result;
 		declaredLinks = discoveredLinks;
@@ -937,6 +942,37 @@ export async function extractContent(
 		if (!httpResult.error) return httpResult;
 		if (isNonRecoverableHttpError(httpResult.error) || httpResult.error === options?.rejectDirectImages) {
 			return httpResult;
+		}
+
+		const domainPolicy = loadFetchContentDomainPolicy();
+		const canUseBrowser = remoteUrl !== null &&
+			!browserAttempted &&
+			options?.mode !== "raw" &&
+			!options?.proxy &&
+			!options?.authFetchProfile &&
+			!redirectPolicy &&
+			domainPolicy.allow.length === 0 &&
+			domainPolicy.deny.length === 0;
+		if (canUseBrowser && isLikelyJavaScriptRenderError(httpResult.error)) {
+			browserAttempted = true;
+			const remainingTimeoutMs = Math.max(1, fetchTimeoutMs - (Date.now() - startedAt));
+			const browserStartedAt = Date.now();
+			try {
+				const renderedHtml = await renderWithDebugBrowser(url, remainingTimeoutMs, signal);
+				const extractionTimeoutMs = Math.max(1, remainingTimeoutMs - (Date.now() - browserStartedAt));
+				const browserExtraction = await extractViaHttp(url, extractionTimeoutMs, signal, options, false, renderedHtml);
+				const { declaredLinks: browserLinks = [], ...browserResult } = browserExtraction;
+				httpResult = browserResult;
+				declaredLinks = browserLinks;
+				if (signal?.aborted) return abortedResult(url);
+				if (!httpResult.error) return httpResult;
+				if (isNonRecoverableHttpError(httpResult.error) || httpResult.error === options?.rejectDirectImages) {
+					return httpResult;
+				}
+			} catch (err) {
+				if (signal?.aborted) return abortedResult(url);
+				browserError = errorMessage(err);
+			}
 		}
 		return null;
 	};
@@ -1222,6 +1258,7 @@ export async function extractContent(
 	const jinaHint = jinaReaderGuidance(fetchRouting, providerOrder, Boolean(remoteUrl) && !fetchRouting.allowRemoteHostedProviders);
 	const guidance = [
 		finalHttpResult?.error ?? "No fetch_content provider returned content",
+		...(browserError ? [`Browser fallback failed: ${browserError}`] : []),
 		...(firecrawlError ? [`Firecrawl fallback failed: ${firecrawlError}`] : []),
 		...(crawl4aiError ? [`Crawl4AI fallback failed: ${crawl4aiError}`] : []),
 		...(tinyfishError ? [`TinyFish fallback failed: ${tinyfishError}`] : []),
@@ -1402,12 +1439,72 @@ const BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,im
 // returns the server's normal representation.
 const MARKDOWN_FIRST_ACCEPT = "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,image/avif;q=0.9,image/webp;q=0.9,image/apng;q=0.9,*/*;q=0.7";
 
+async function raceWithDeadline<T>(
+	operation: Promise<T>,
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		const abort = () => reject(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+		if (signal?.aborted) abort();
+		else {
+			onAbort = abort;
+			signal?.addEventListener("abort", onAbort, { once: true });
+		}
+		timer = setTimeout(() => reject(new DOMException("Browser rendering timed out.", "TimeoutError")), Math.max(1, timeoutMs));
+	});
+	try {
+		return await Promise.race([operation, deadline]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+async function renderWithDebugBrowser(url: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+	// ddg-ts uses the same lazily loaded CDP connection. Keep the user's browser
+	// alive: closing the Playwright connection only closes its transport.
+	const { chromium } = await import("playwright");
+	const endpoint = process.env.DDG_BROWSER_DEBUG_URL ?? "ws://localhost:9222/devtools/browser";
+	const startedAt = Date.now();
+	let browser: Browser | undefined;
+	let page: Page | undefined;
+	try {
+		browser = await raceWithDeadline(chromium.connectOverCDP(endpoint), signal, timeoutMs);
+		const context = browser.contexts()[0];
+		if (!context) throw new Error("The debugging browser has no default context");
+		const remaining = () => Math.max(1, timeoutMs - (Date.now() - startedAt));
+		page = await raceWithDeadline(context.newPage(), signal, remaining());
+		const response = await raceWithDeadline(
+			page.goto(url, { waitUntil: "domcontentloaded", timeout: remaining() }),
+			signal,
+			remaining(),
+		);
+		if (response && !response.ok()) throw new Error(`HTTP ${response.status()}: ${response.statusText()}`);
+		// Give client-side rendering a chance to finish without letting an
+		// indefinitely polling page consume the whole fetch timeout.
+		await page.waitForLoadState("networkidle", { timeout: Math.min(5000, remaining()) }).catch(() => {});
+		signal?.throwIfAborted();
+		return await raceWithDeadline(page.content(), signal, remaining());
+	} finally {
+		if (page) await page.close().catch(() => {});
+		if (browser) await browser.close().catch(() => {});
+	}
+}
+
+function isLikelyJavaScriptRenderError(error: string | null): boolean {
+	return error !== null && (error.includes("Page appears to be JavaScript-rendered") || error.includes("content may load dynamically"));
+}
+
 async function extractViaHttp(
 	url: string,
 	timeoutMs: number,
 	signal?: AbortSignal,
 	options?: ExtractOptions,
 	preferMarkdown = options?.mode !== "raw",
+	renderedHtml?: string,
 ): Promise<HttpExtractedContent> {
 	const activityId = activityMonitor.logStart({ type: "fetch", url });
 
@@ -1443,9 +1540,13 @@ async function extractViaHttp(
 				"Upgrade-Insecure-Requests": "1",
 			},
 		};
-		const response = authProfile
-			? await fetchAuthenticatedRemoteUrl(url, requestInit, { ssrf, domainPolicy, redirects, proxy: options?.proxy, ...(options?.lookup ? { lookup: options.lookup } : {}) }, authProfile)
-			: await fetchRemoteUrl(
+		let response: Response;
+		if (renderedHtml !== undefined) {
+			response = new Response(renderedHtml, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+		} else if (authProfile) {
+			response = await fetchAuthenticatedRemoteUrl(url, requestInit, { ssrf, domainPolicy, redirects, proxy: options?.proxy, ...(options?.lookup ? { lookup: options.lookup } : {}) }, authProfile);
+		} else {
+			response = await fetchRemoteUrl(
 				url,
 				requestInit,
 				{
@@ -1465,6 +1566,7 @@ async function extractViaHttp(
 					} : {}),
 				},
 			);
+		}
 
 		if (!response.ok && options?.mode !== "raw") {
 			activityMonitor.logComplete(activityId, response.status);
